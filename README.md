@@ -79,25 +79,59 @@ Added:
 
 You need Go ≥ 1.25. The first build downloads three modules: GORM, its Postgres driver and a pure-Go SQLite driver. No Docker, Redis or C compiler is needed.
 
+The Go commands below run from the `prototype/` directory:
+
 ```bash
 cd prototype
-go vet ./...
-go test ./...                     # unit + end-to-end saga tests + order-store contract (memory and SQLite)
-FLASHSALE_E2E_STORE=sqlite go test ./e2e   # the end-to-end saga on the GORM store
-FLASHSALE_TEST_DATABASE_URL=... go test ./order/gormstore   # contract tests on a real Postgres
-go test -race ./...               # if cgo/gcc is available (recommended)
-go test -run xxx -bench . ./seats # hold benchmark
+go mod download                   # optional: fetch dependencies up front
+```
 
-# full journey under load (two terminals)
-go run ./cmd/server                                   # 50K seats, admit 5K users/s, flaky fake PSP
-go run ./cmd/server -db sqlite                        # same, orders in SQLite through GORM
-FLASHSALE_DATABASE_URL=... go run ./cmd/server -db postgres   # orders in Postgres (via PgBouncer)
+### Run the tests
+
+```bash
+go vet ./...                      # static checks
+go test ./...                     # unit + end-to-end saga tests + order-store contract (memory and SQLite)
+go test -v ./e2e                  # end-to-end scenarios with verbose output
+FLASHSALE_E2E_STORE=sqlite go test ./e2e                    # the end-to-end saga on the GORM/SQLite store
+FLASHSALE_TEST_DATABASE_URL=... go test ./order/gormstore   # contract tests on a real Postgres (optional)
+go test -race ./...               # race detector; needs cgo/gcc (recommended)
+go test -count=30 ./seats ./e2e   # repeat the concurrency tests to shake out flakes
+go test -run xxx -bench . ./seats # hold benchmark
+```
+
+### Run the project
+
+The server and the load generator run in two terminals.
+
+```bash
+# terminal 1: start the server on 127.0.0.1:8080 (pick one)
+go run ./cmd/server                                         # 50K seats, admit 5K users/s, flaky fake PSP, in-memory orders
+go run ./cmd/server -db sqlite                              # same, orders in SQLite (flashsale.db) through GORM
+FLASHSALE_DATABASE_URL=... go run ./cmd/server -db postgres # orders in Postgres (via PgBouncer)
+go run ./cmd/server -h                                      # list all flags (venue size, hold TTL, PSP faults, bulkheads, pool)
+
+# terminal 2: drive a full drop against it
 go run ./cmd/loadgen -users 60000 -concurrency 3000   # exits non-zero if any invariant breaks
+go run ./cmd/loadgen -users 2000 -concurrency 200     # quick smoke run
 
 # chaos: take the PSP down mid-drop, then bring it back
 curl -XPOST localhost:8080/admin/flags -d '{"chaos_psp_down":true}'
 curl -XPOST localhost:8080/admin/flags -d '{"chaos_psp_down":false}'
-curl localhost:8080/admin/stats ; curl localhost:8080/metrics
+
+# inspect
+curl localhost:8080/admin/stats
+curl localhost:8080/metrics
+```
+
+### k6 load profiles (optional)
+
+Needs [k6](https://k6.io/). Run from the repo root against the prototype server at 1% scale:
+
+```bash
+cd loadtest
+k6 run -e BASE_URL=http://127.0.0.1:8080 -e SCALE=0.01 spike.js
+k6 run -e BASE_URL=http://127.0.0.1:8080 -e SCALE=0.01 -e DURATION=10m soak.js   # default is 8h
+k6 run -e BASE_URL=http://127.0.0.1:8080 -e SCALE=0.01 stress.js
 ```
 
 `FLASHSALE_TOKEN_SECRET` (see [.env.example](.env.example)) sets the token signing key. If it is unset, the server generates a random key for each process.
