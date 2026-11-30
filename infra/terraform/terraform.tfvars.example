@@ -1,0 +1,5 @@
+region             = "eu-west-1"
+dr_region          = "eu-central-1"
+vpc_id             = "vpc-REPLACE"
+private_subnet_ids = ["subnet-REPLACE-a", "subnet-REPLACE-b", "subnet-REPLACE-c"]
+kms_key_arn        = "arn:aws:kms:eu-west-1:ACCOUNT_ID:key/REPLACE"

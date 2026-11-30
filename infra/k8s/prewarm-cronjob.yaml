@@ -1,0 +1,54 @@
+# Scheduled drop pre-warm. The drop scheduler renders one of these per sale
+# (times below are an example). At T-15 min it raises the KEDA floors to peak
+# capacity, warms connection pools and the CDN, and runs the smoke test
+# that was started against one canary cell at T-30 min. At T+30 min floors go back.
+apiVersion: batch/v1
+kind: CronJob
+metadata: { name: prewarm-drop-2026-11, namespace: checkout }
+spec:
+  schedule: "45 17 27 11 *"         # T-15 min for a 18:00 UTC drop
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          serviceAccountName: drop-scaler   # RBAC: patch scaledobjects in ns checkout only
+          restartPolicy: Never
+          containers:
+            - name: scale
+              image: registry.example.invalid/platform/kubectl:1.31
+              command: ["/bin/sh", "-c"]
+              args:
+                - |
+                  set -e
+                  # Peak capacity from the capacity model: 20K writes/s -> 80 reservation pods,
+                  # ~50K origin rps -> 150 gateway pods (2x headroom, survives losing an AZ).
+                  kubectl -n checkout patch scaledobject reservation   --type merge -p '{"spec":{"minReplicaCount":80}}'
+                  kubectl -n checkout patch scaledobject gateway       --type merge -p '{"spec":{"minReplicaCount":150}}'
+                  kubectl -n checkout patch scaledobject payment-worker --type merge -p '{"spec":{"minReplicaCount":48}}'
+                  kubectl -n checkout patch deployment   pgbouncer     --type merge -p '{"spec":{"replicas":12}}'
+                  kubectl -n checkout rollout status deployment/reservation --timeout=8m
+                  # Warm caches and pools: hit catalog/availability through the CDN from each POP group.
+                  /opt/drop/warm-cdn.sh "$SALE_ID"
+                  /opt/drop/go-no-go.sh "$SALE_ID"   # checks: pods Ready, Redis mem < 60%, Kafka ISR full, PSP sandbox ping
+              env:
+                - { name: SALE_ID, value: drop-2026-11 }
+---
+# Warm node pool: Karpenter keeps spare, pre-pulled capacity for unscheduled
+# spikes so the first 10x does not wait 2-4 minutes for EC2.
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata: { name: checkout-warm }
+spec:
+  template:
+    spec:
+      requirements:
+        - { key: karpenter.k8s.aws/instance-family, operator: In, values: [c7i, c7g] }
+        - { key: topology.kubernetes.io/zone, operator: In, values: [az1, az2, az3] }
+      nodeClassRef: { group: karpenter.k8s.aws, kind: EC2NodeClass, name: checkout }
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 30m
+# plus a low-priority "balloon" Deployment (priorityClass: overprovisioning,
+# 60 pods x 2 CPU) that real pods preempt instantly; its nodes stay warm.

@@ -1,0 +1,104 @@
+# Reservation service: scaling on load signals, not CPU.
+# Signals (Prometheus, via KEDA):
+#   - in-flight requests per pod (leading: rises before CPU does)
+#   - waiting-room admission rate (we know the incoming load before it hits)
+# CPU is kept only as a backstop trigger.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: reservation
+  namespace: checkout
+spec:
+  replicas: 9                       # normal-day floor: 3 per AZ (2K rps needs ~2)
+  strategy:
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 25% }
+  selector: { matchLabels: { app: reservation } }
+  template:
+    metadata:
+      labels: { app: reservation }
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector: { matchLabels: { app: reservation } }
+      priorityClassName: checkout-critical
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: app
+          image: registry.example.invalid/checkout/reservation:REPLACE_WITH_DIGEST
+          ports: [{ containerPort: 8080 }]
+          env:
+            - name: FLASHSALE_TOKEN_SECRET
+              valueFrom: { secretKeyRef: { name: waitroom-token-key, key: current } }  # from External Secrets, not in git
+          resources:
+            requests: { cpu: "2", memory: 2Gi }
+            limits: { memory: 2Gi }
+          readinessProbe:
+            httpGet: { path: /readyz, port: 8080 }
+            periodSeconds: 2
+          lifecycle:
+            preStop: { exec: { command: ["sleep", "10"] } }   # let the LB drain before SIGTERM
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: { name: reservation, namespace: checkout }
+spec:
+  maxUnavailable: 5%
+  selector: { matchLabels: { app: reservation } }
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata: { name: reservation, namespace: checkout }
+spec:
+  scaleTargetRef: { name: reservation }
+  minReplicaCount: 9
+  maxReplicaCount: 600
+  pollingInterval: 5                # seconds; CPU-HPA defaults are far too slow for a 30 s ramp
+  cooldownPeriod: 600               # scale in slowly; drops have aftershocks
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 0
+          policies:
+            - { type: Percent, value: 400, periodSeconds: 15 }   # 5x per 15 s
+        scaleDown:
+          stabilizationWindowSeconds: 600
+          policies:
+            - { type: Percent, value: 10, periodSeconds: 60 }
+  triggers:
+    - type: prometheus              # leading signal: requests in flight per pod
+      metadata:
+        serverAddress: http://prometheus.monitoring:9090
+        query: sum(http_server_active_requests{service="reservation"})
+        threshold: "64"             # per pod; Little's law: 1,000 rps x 20 ms ~ 20, x3 headroom
+    - type: prometheus              # predictive signal: what the waiting room is about to send
+      metadata:
+        serverAddress: http://prometheus.monitoring:9090
+        query: sum(rate(flashsale_waitroom_admitted_total[30s])) * 2   # ~2 write calls per admitted user
+        threshold: "700"            # target rps per pod (tested 1,000)
+    - type: cpu                     # backstop only
+      metricType: Utilization
+      metadata: { value: "70" }
+---
+# Payment workers scale on consumer lag and age of the oldest message, and
+# are capped: more workers than the PSP limit allows only buys 429s.
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata: { name: payment-worker, namespace: checkout }
+spec:
+  scaleTargetRef: { name: payment-worker }
+  minReplicaCount: 6
+  maxReplicaCount: 96               # = orders.v1 partitions
+  pollingInterval: 5
+  triggers:
+    - type: kafka
+      metadata:
+        bootstrapServers: b-1.orders-msk.internal:9098
+        consumerGroup: payment-worker
+        topic: orders.v1
+        lagThreshold: "200"
+# Each worker runs a key-ordered parallel consumer: up to 16 PSP calls in
+# flight per partition (different order_ids), committing the lowest
+# completed offset. 96 partitions x 16 = 1,536 concurrent calls >= 900/s x ~1 s.

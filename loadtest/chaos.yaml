@@ -1,0 +1,87 @@
+# Chaos experiment catalogue. Run in staging under the spike profile at 20%
+# scale, then as a monthly game day. Tooling: AWS FIS for infra faults,
+# Chaos Mesh for pod/network faults, the PSP sandbox's fault modes (or the
+# fake PSP in the prototype: POST /admin/flags {"chaos_psp_down": true}).
+# Every experiment has a hypothesis, an abort condition and expected signals.
+
+experiments:
+  - name: psp-outage
+    fault: PSP returns 503 for 3 minutes
+    hypothesis: >
+      Payment breaker opens within 10 s; ChargeRequested waits in Kafka;
+      admission rate drops to 25%; holds that run out of time are cancelled
+      without charge; zero charges without a PAID order after recovery.
+    expect: [psp_breaker_open==1, orders_log_lag rises then drains < 5 min after recovery,
+             recon R1/R2/R3 == 0]
+    abort_if: reservation p99 > 1 s for 2 min
+    prototype: verified (README "PSP outage run")
+
+  - name: psp-slow-and-lossy
+    fault: PSP p99 latency 6 s, 20% timeouts, 5% lost replies
+    hypothesis: worker retries are bounded by the retry budget; no double charge; UNKNOWN resolves via lookup
+    expect: [payment_retries_total bounded, recon R2 == 0, payments UNKNOWN older than 5 min == 0]
+    abort_if: PSP 429 rate > 10% (we are exceeding the contract)
+    prototype: verified (e2e TestLostReplyThenRetryChargesOnce, TestDropEndToEndWithFlakyPSP)
+
+  - name: redis-primary-kill
+    fault: kill the primary of the shard owning the 10 hottest sections
+    hypothesis: >
+      replica promoted < 15 s; holds on that shard fail fast (503 Retry-After)
+      meanwhile, other shards unaffected; if writes were lost, the section is
+      rebuilt from Postgres and the DB unique index blocks any double-sell.
+    expect: [hold errors confined to one shard, recon R4 == 0]
+    abort_if: errors on more than one shard
+
+  - name: az-loss
+    fault: blackhole one AZ (subnets + Aurora writer if there)
+    hypothesis: Aurora fails over < 60 s; EKS reschedules; reservation SLO burn < 2% of monthly budget
+    expect: [aurora failover event, pods Ready in remaining AZs, error budget burn]
+    abort_if: no recovery after 5 min
+
+  - name: kafka-broker-loss
+    fault: terminate 1 of 3 MSK brokers
+    hypothesis: RF=3, min.insync=2 keeps producing; consumer group rebalances < 30 s; no message loss
+    expect: [outbox backlog < 10 s, no gap in order events]
+
+  - name: payment-worker-crash-loop
+    fault: kill -9 payment workers every 20 s
+    hypothesis: at-least-once redelivery + idempotency keeps charges exactly-once
+    expect: [recon R1/R2 == 0, PAID count matches PSP captures]
+    prototype: verified (e2e TestConsumerCrashRedelivery)
+
+  - name: db-write-failure-after-charge
+    fault: Postgres rejects writes for 30 s while charges are in flight
+    hypothesis: workers do not ack; after recovery the redelivered message finds the charge and completes the order
+    expect: [no charge without order after 2 min]
+    prototype: verified (e2e TestChargeOkButOrderWriteFails)
+
+  - name: sweeper-stopped
+    fault: scale hold sweeper to 0 for 2 minutes
+    hypothesis: stuck-hold alert (R5) fires within 1 min; reconciler releases stuck holds
+    expect: [alert StuckReservations fires, seats return after sweeper restarts]
+
+  - name: retry-storm
+    fault: inject 2 s latency on reservation for 60 s, clients retry
+    hypothesis: retry budgets + Retry-After + full jitter keep offered load < 1.3x; system recovers
+                without manual action once latency is removed (no metastable state)
+    expect: [gateway shed_total rises then falls, p99 returns to baseline < 2 min after]
+
+  - name: bot-flood
+    fault: 2M rps from 50K IPs with valid-looking headers, no admission token
+    hypothesis: absorbed at the edge (bot score / PoW / no token); origin rps unchanged
+    expect: [origin request rate flat, edge challenge rate up]
+
+  - name: unscheduled-viral-spike
+    fault: 0 -> 300K rps with no pre-warm
+    hypothesis: waiting room engages < 10 s; origin scales 10x from warm pool < 90 s; no SLO breach for admitted users
+    expect: [waitroom_depth > 0 within 10 s, KEDA scale events, hold p99 < 500 ms]
+
+game_day:
+  cadence: monthly, plus T-7 days before every tier-1 drop
+  roles: [incident commander, ops/scaling, payments owner, comms, scribe]
+  steps:
+    - announce window; freeze deploys
+    - run spike at 20% scale; inject 2-3 experiments from the list (unannounced to responders)
+    - responders use only the runbook and dashboards
+    - stop on abort condition; record time-to-detect and time-to-mitigate
+    - blameless review within 48 h; each gap becomes a ticket with an owner

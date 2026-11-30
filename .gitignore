@@ -1,0 +1,21 @@
+# Secrets and local config: never commit
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.tfvars
+!*.tfvars.example
+.terraform/
+*.tfstate
+*.tfstate.*
+
+# Build and tool output
+/prototype/bin/
+*.test
+*.out
+coverage.*
+.DS_Store
+.idea/
+.vscode/
